@@ -73,8 +73,8 @@ workflow {
             tuple(row.sampleName, read1, read2)
         }
 
-    dnaBam_ch.view { "WES Channel item: $it" }
-    fastq_ch.view { "FASTQ Channel item: $it" }
+    dnaBam_ch.view { item -> "WES Channel item: $item" }
+    fastq_ch.view { item -> "FASTQ Channel item: $item" }
 
     // Reference files setup
     genome_fa                = file(params.genomeFa)
