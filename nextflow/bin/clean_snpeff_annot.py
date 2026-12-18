@@ -1,143 +1,281 @@
 #!/usr/bin/env python3
+"""Clean and rank SnpEff ANN entries with A-to-I strand-concordance labeling."""
+
+from __future__ import annotations
+
 import argparse
 import re
+from pathlib import Path
+from typing import Any
+
 import pandas as pd
 
-HGVS_CHANGE_RE = re.compile(r"([ACGT]>[ACGT])$")
-
-BIOTYPE_PRIORITY = {
+BIOTYPE_PRIORITY: dict[str, int] = {
     "protein_coding": 1,
     "lncRNA": 2,
     "pseudogene": 3,
 }
 
-
-def extract_hgvs_change(hgvs_str: str) -> str:
-    match = HGVS_CHANGE_RE.search(str(hgvs_str or "").strip())
-    return match.group(1) if match else ""
+HGVS_CHANGE_RE = re.compile(r"([ACGT])>([ACGT])", re.IGNORECASE)
 
 
-def expected_transcript_change(ref: str, alt: str, strand_val: str) -> str | None:
-    ref_u = str(ref or "").strip().upper()
-    alt_u = str(alt or "").strip().upper()
-    strand_s = str(strand_val or "").strip()
+def expected_transcript_change(ref: str, alt: str, strand: str) -> str | None:
+    """Return expected A-to-I transcript change ('A>G') for strand-aware HGVS.c checks."""
+    ref_u = (ref or "").strip().upper()
+    alt_u = (alt or "").strip().upper()
+    strand_s = (strand or "").strip()
 
-    if strand_s == "1" and ref_u and alt_u:
-        return f"{ref_u}>{alt_u}"
-    if strand_s == "0" and ref_u == "T" and alt_u == "C":
-        return "A>G"
+    if not ref_u or not alt_u:
+        return None
+
+    # Strand 1 (forward/sense): expect canonical A>G edit
+    if strand_s == "1":
+        if ref_u == "A" and alt_u == "G":
+            return "A>G"
+        return None
+
+    # Strand 0 (reverse/antisense): expect genomic T>C representing A>G on transcript
+    if strand_s == "0":
+        if ref_u == "T" and alt_u == "C":
+            return "A>G"
+        return None
+
+    # Strand 2 (unknown/undefined) or anything else
     return None
 
 
-def parse_ann_entries(ann_str: str) -> list[dict]:
-    if pd.isna(ann_str) or not str(ann_str).strip():
+def parse_ann_entries(ann_value: Any) -> list[dict[str, str]]:
+    """Parse a SnpEff ANN string into structured dictionaries."""
+    if ann_value is None or (isinstance(ann_value, float) and pd.isna(ann_value)):
         return []
 
-    entries = []
-    for raw_entry in str(ann_str).split(","):
-        entry_clean = raw_entry.strip()
-        if not entry_clean:
+    raw = str(ann_value).strip()
+    if not raw or raw == ".":
+        return []
+
+    entries: list[dict[str, str]] = []
+    for idx, chunk in enumerate(raw.split(",")):
+        parts = chunk.split("|")
+        if len(parts) < 4:
             continue
-        parts = [p.strip() for p in entry_clean.split("|")]
-        get = lambda idx: parts[idx] if idx < len(parts) else ""
-        hgvs_c = get(9)
-        entries.append({
-            "raw": entry_clean,
-            "allele": get(0),
-            "effect": get(1),
-            "impact": get(2),
-            "gene": get(3),
-            "gene_id": get(4),
-            "feature_type": get(5),
-            "feature_id": get(6),
-            "biotype": get(7),
-            "rank": get(8),
-            "hgvs_c": hgvs_c,
-            "hgvs_change": extract_hgvs_change(hgvs_c),
-        })
+
+        def get_field(i: int) -> str:
+            return parts[i].strip() if i < len(parts) else ""
+
+        entries.append(
+            {
+                "idx": str(idx),
+                "allele": get_field(0),
+                "effect": get_field(1),
+                "impact": get_field(2),
+                "gene": get_field(3),
+                "gene_id": get_field(4),
+                "feature_type": get_field(5),
+                "feature_id": get_field(6),
+                "biotype": get_field(7),
+                "rank": get_field(8),
+                "hgvs_c": get_field(9),
+                "hgvs_p": get_field(10),
+                "raw": chunk.strip(),
+            }
+        )
+
     return entries
 
 
-def clean_row_annotations(row: pd.Series) -> pd.Series:
-    entries = parse_ann_entries(row.get("ANN", ""))
-    strand_s = str(row.get("STRAND", "") or "").strip()
-    expected_chg = expected_transcript_change(
-        row.get("REF", ""),
-        row.get("ALT", ""),
-        strand_s,
-    )
+def extract_feature_id(entry: dict[str, str]) -> str:
+    """Return the raw feature_id subfield if non-empty and not '.'."""
+    feature_id = (entry.get("feature_id") or "").strip()
+    return "" if not feature_id or feature_id == "." else feature_id
 
+
+def collect_feature_ids(entries: list[dict[str, str]]) -> list[str]:
+    """Collect deduplicated feature_ids from ANN entries while preserving order."""
+    seen: set[str] = set()
+    ids: list[str] = []
+    for entry in entries:
+        fid = extract_feature_id(entry)
+        if fid and fid not in seen:
+            seen.add(fid)
+            ids.append(fid)
+    return ids
+
+
+def hgvs_c_matches_change(hgvs_c: str, expected_chg: str) -> bool:
+    """Check whether an HGVS.c string ends with or contains the expected X>Y change."""
+    if not hgvs_c or not expected_chg:
+        return False
+
+    chg_upper = expected_chg.strip().upper()
+    hgvs_upper = hgvs_c.strip().upper()
+
+    if hgvs_upper.endswith(chg_upper):
+        return True
+
+    matches = HGVS_CHANGE_RE.findall(hgvs_upper)
+    if not matches:
+        return False
+
+    last_ref, last_alt = matches[-1]
+    return f"{last_ref}>{last_alt}" == chg_upper
+
+
+def biotype_rank(biotype: str) -> int:
+    """Rank biotypes for primary transcript selection."""
+    return BIOTYPE_PRIORITY.get((biotype or "").strip(), 999)
+
+
+def format_clean_ann(entries: list[dict[str, str]]) -> str:
+    """Format ranked ANN entries into a compact semicolon-delimited summary."""
+    formatted: list[str] = []
+    for e in entries:
+        pieces = [
+            e["gene"] or ".",
+            e["feature_id"] or ".",
+            e["effect"] or ".",
+            e["impact"] or ".",
+            e["biotype"] or ".",
+            e["hgvs_c"] or ".",
+            e["hgvs_p"] or ".",
+        ]
+        formatted.append(":".join(pieces))
+    return "; ".join(formatted)
+
+
+def clean_row_annotations(
+    ref: Any,
+    alt: Any,
+    strand: Any,
+    ann: Any,
+) -> dict[str, Any]:
+    """Rank SnpEff annotations for one row without dropping the row."""
+    ref_s = "" if pd.isna(ref) else str(ref)
+    alt_s = "" if pd.isna(alt) else str(alt)
+    strand_s = "" if pd.isna(strand) else str(strand).strip()
+
+    entries = parse_ann_entries(ann)
     if not entries:
-        return pd.Series({
+        return {
             "PRIMARY_GENE": "",
-            "PRIMARY_BIOTYPE": "",
+            "PRIMARY_FEATURE_ID": "",
             "PRIMARY_EFFECT": "",
             "PRIMARY_IMPACT": "",
+            "PRIMARY_BIOTYPE": "",
+            "PRIMARY_HGVS_C": "",
+            "PRIMARY_HGVS_P": "",
             "PRIMARY_RANK": "",
-            "PRIMARY_HGVS": "",
-            "OTHER_BIOTYPES": "",
             "N_MATCHED_ANN": 0,
+            "N_TOTAL_ANN": 0,
             "ANN_FILTER_STATUS": "no_ann",
+            "TRANSCRIPT_IDS": "",
             "CLEAN_ANN": "",
-        })
+            "OTHER_BIOTYPES": "",
+        }
 
-    if expected_chg:
-        matched = [e for e in entries if e["hgvs_change"] == expected_chg]
+    expected_chg = expected_transcript_change(ref_s, alt_s, strand_s)
+
+    if expected_chg is not None:
+        matched = [e for e in entries if hgvs_c_matches_change(e["hgvs_c"], expected_chg)]
         if matched:
             candidates = matched
-            filter_status = "matched"
+            status = "annot_strand_matched"
+            n_matched = len(matched)
         else:
             candidates = entries
-            filter_status = "fallback_unmatched"
-    elif strand_s == "2":
-        candidates = entries
-        filter_status = "unknown_strand_2"
+            status = "annot_strand_unmatched"
+            n_matched = 0
     else:
         candidates = entries
-        filter_status = "unstranded_or_other"
+        n_matched = 0
+        if strand_s == "2":
+            status = "undefined_edit_strand"
+        else:
+            status = "unexpected_edit"
 
     ranked = sorted(
-        enumerate(candidates),
-        key=lambda item: (BIOTYPE_PRIORITY.get(item[1]["biotype"], 999), item[0]),
+        candidates,
+        key=lambda e: (biotype_rank(e["biotype"]), int(e["idx"])),
     )
-    ordered = [e for _, e in ranked]
-    primary = ordered[0]
+    primary = ranked[0]
 
-    primary_bio = primary["biotype"] or "unannotated"
-    other_bios = []
-    for e in ordered[1:]:
-        b = e["biotype"] or "unannotated"
-        if b != primary_bio and b not in other_bios:
-            other_bios.append(b)
+    all_biotypes = [e["biotype"] for e in entries if e["biotype"]]
+    other_biotypes = sorted(
+        {b for b in all_biotypes if b != primary["biotype"]}
+    )
+    feature_ids = collect_feature_ids(entries)
 
-    return pd.Series({
+    return {
         "PRIMARY_GENE": primary["gene"],
-        "PRIMARY_BIOTYPE": primary["biotype"],
+        "PRIMARY_FEATURE_ID": primary["feature_id"],
         "PRIMARY_EFFECT": primary["effect"],
         "PRIMARY_IMPACT": primary["impact"],
+        "PRIMARY_BIOTYPE": primary["biotype"],
+        "PRIMARY_HGVS_C": primary["hgvs_c"],
+        "PRIMARY_HGVS_P": primary["hgvs_p"],
         "PRIMARY_RANK": primary["rank"],
-        "PRIMARY_HGVS": primary["hgvs_c"],
-        "OTHER_BIOTYPES": ";".join(other_bios),
-        "N_MATCHED_ANN": len(ordered),
-        "ANN_FILTER_STATUS": filter_status,
-        "CLEAN_ANN": ",".join(e["raw"] for e in ordered),
-    })
+        "N_MATCHED_ANN": n_matched,
+        "N_TOTAL_ANN": len(entries),
+        "ANN_FILTER_STATUS": status,
+        "TRANSCRIPT_IDS": ";".join(feature_ids),
+        "CLEAN_ANN": format_clean_ann(ranked),
+        "OTHER_BIOTYPES": ";".join(other_biotypes),
+    }
+
+
+def clean_dataframe(
+    df: pd.DataFrame,
+    ref_col: str = "REF",
+    alt_col: str = "ALT",
+    strand_col: str = "STRAND",
+    ann_col: str = "ANN",
+) -> pd.DataFrame:
+    """Append cleaned annotation columns to df while preserving row count and order."""
+    required = [ref_col, alt_col, strand_col, ann_col]
+    missing = [col for col in required if col not in df.columns]
+    if missing:
+        raise KeyError(f"Missing required columns: {', '.join(missing)}")
+
+    cleaned_rows = [
+        clean_row_annotations(ref_val, alt_val, strand_val, ann_val)
+        for ref_val, alt_val, strand_val, ann_val in zip(
+            df[ref_col].tolist(),
+            df[alt_col].tolist(),
+            df[strand_col].tolist(),
+            df[ann_col].tolist(),
+        )
+    ]
+
+    cleaned_df = pd.DataFrame(cleaned_rows, index=df.index)
+    out_df = pd.concat([df, cleaned_df], axis=1)
+    assert len(out_df) == len(df), "Row count changed during annotation cleanup."
+    return out_df
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Clean SnpEff ANN annotations with A-to-I strand-concordance labels."
+    )
+    parser.add_argument("input_path", type=Path, help="Input TSV/CSV table.")
+    parser.add_argument("output_path", type=Path, help="Output TSV/CSV table.")
+    parser.add_argument("--sep", default="\t", help="Field delimiter (default: tab).")
+    parser.add_argument("--ref-col", default="REF", help="Reference allele column.")
+    parser.add_argument("--alt-col", default="ALT", help="Alternate allele column.")
+    parser.add_argument("--strand-col", default="STRAND", help="Edit strand column.")
+    parser.add_argument("--ann-col", default="ANN", help="SnpEff ANN column.")
+    return parser.parse_args()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Clean SnpEff ANN while preserving strictly one row per site."
+    args = parse_args()
+    df = pd.read_csv(args.input_path, sep=args.sep, dtype=str, keep_default_na=False)
+    out_df = clean_dataframe(
+        df,
+        ref_col=args.ref_col,
+        alt_col=args.alt_col,
+        strand_col=args.strand_col,
+        ann_col=args.ann_col,
     )
-    parser.add_argument("--input", required=True, help="Input TSV file")
-    parser.add_argument("--output", required=True, help="Output TSV file")
-    args = parser.parse_args()
-
-    df = pd.read_csv(args.input, sep="\t", dtype=str, keep_default_na=False)
-    cleaned_cols = df.apply(clean_row_annotations, axis=1)
-    out_df = pd.concat([df, cleaned_cols], axis=1)
-
-    assert len(out_df) == len(df), "Row count changed; site uniqueness broken!"
-    out_df.to_csv(args.output, sep="\t", index=False)
+    out_df.to_csv(args.output_path, sep=args.sep, index=False)
 
 
 if __name__ == "__main__":
