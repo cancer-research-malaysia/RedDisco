@@ -18,6 +18,33 @@ BIOTYPE_PRIORITY: dict[str, int] = {
 
 HGVS_CHANGE_RE = re.compile(r"([ACGT])>([ACGT])", re.IGNORECASE)
 
+FINAL_COLUMNS: list[str] = [
+    "CHROM",
+    "POS",
+    "REF",
+    "ALT",
+    "STRAND",
+    "FREQ",
+    "COV",
+    "REPTYPE",
+    "REPNAME",
+    "REDIPORTAL",
+    "EDITSTATUS",
+    "PRIMARY_GENE",
+    "PRIMARY_FEATURE_ID",
+    "PRIMARY_EFFECT",
+    "PRIMARY_IMPACT",
+    "PRIMARY_BIOTYPE",
+    "PRIMARY_HGVS_C",
+    "PRIMARY_HGVS_P",
+    "PRIMARY_RANK",
+    "N_MATCHED_ANN",
+    "N_TOTAL_ANN",
+    "OTHER_ANNOT_FEATURE_IDS",
+    "OTHER_BIOTYPES",
+    "ANN_FILTER_STATUS",
+]
+
 
 def expected_transcript_change(ref: str, alt: str, strand: str) -> str | None:
     """Return expected A-to-I transcript change ('A>G') for strand-aware HGVS.c checks."""
@@ -89,13 +116,16 @@ def extract_feature_id(entry: dict[str, str]) -> str:
     return "" if not feature_id or feature_id == "." else feature_id
 
 
-def collect_feature_ids(entries: list[dict[str, str]]) -> list[str]:
+def collect_feature_ids(
+    entries: list[dict[str, str]],
+    exclude_id: str = "",
+) -> list[str]:
     """Collect deduplicated feature_ids from ANN entries while preserving order."""
     seen: set[str] = set()
     ids: list[str] = []
     for entry in entries:
         fid = extract_feature_id(entry)
-        if fid and fid not in seen:
+        if fid and fid != exclude_id and fid not in seen:
             seen.add(fid)
             ids.append(fid)
     return ids
@@ -166,10 +196,10 @@ def clean_row_annotations(
             "PRIMARY_RANK": "",
             "N_MATCHED_ANN": 0,
             "N_TOTAL_ANN": 0,
-            "ANN_FILTER_STATUS": "no_ann",
-            "TRANSCRIPT_IDS": "",
-            "CLEAN_ANN": "",
+            "OTHER_ANNOT_FEATURE_IDS": "",
             "OTHER_BIOTYPES": "",
+            "ANN_FILTER_STATUS": "no_ann",
+            "CLEAN_ANN": "",
         }
 
     expected_chg = expected_transcript_change(ref_s, alt_s, strand_s)
@@ -197,12 +227,13 @@ def clean_row_annotations(
         key=lambda e: (biotype_rank(e["biotype"]), int(e["idx"])),
     )
     primary = ranked[0]
+    primary_fid = extract_feature_id(primary)
 
     all_biotypes = [e["biotype"] for e in entries if e["biotype"]]
     other_biotypes = sorted(
         {b for b in all_biotypes if b != primary["biotype"]}
     )
-    feature_ids = collect_feature_ids(entries)
+    other_feature_ids = collect_feature_ids(entries, exclude_id=primary_fid)
 
     return {
         "PRIMARY_GENE": primary["gene"],
@@ -215,10 +246,10 @@ def clean_row_annotations(
         "PRIMARY_RANK": primary["rank"],
         "N_MATCHED_ANN": n_matched,
         "N_TOTAL_ANN": len(entries),
-        "ANN_FILTER_STATUS": status,
-        "TRANSCRIPT_IDS": ";".join(feature_ids),
-        "CLEAN_ANN": format_clean_ann(ranked),
+        "OTHER_ANNOT_FEATURE_IDS": ";".join(other_feature_ids),
         "OTHER_BIOTYPES": ";".join(other_biotypes),
+        "ANN_FILTER_STATUS": status,
+        "CLEAN_ANN": format_clean_ann(ranked),
     }
 
 
@@ -228,8 +259,10 @@ def clean_dataframe(
     alt_col: str = "ALT",
     strand_col: str = "STRAND",
     ann_col: str = "ANN",
+    columns: list[str] | None = FINAL_COLUMNS,
+    strict_columns: bool = True,
 ) -> pd.DataFrame:
-    """Append cleaned annotation columns to df while preserving row count and order."""
+    """Append cleaned annotation columns, optionally reorder/drop columns, and keep row count."""
     required = [ref_col, alt_col, strand_col, ann_col]
     missing = [col for col in required if col not in df.columns]
     if missing:
@@ -248,6 +281,14 @@ def clean_dataframe(
     cleaned_df = pd.DataFrame(cleaned_rows, index=df.index)
     out_df = pd.concat([df, cleaned_df], axis=1)
     assert len(out_df) == len(df), "Row count changed during annotation cleanup."
+
+    if columns is not None:
+        missing_out = [col for col in columns if col not in out_df.columns]
+        if missing_out and strict_columns:
+            raise KeyError(f"Missing expected output columns: {', '.join(missing_out)}")
+        present = [col for col in columns if col in out_df.columns]
+        out_df = out_df[present]
+
     return out_df
 
 
@@ -262,6 +303,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--alt-col", default="ALT", help="Alternate allele column.")
     parser.add_argument("--strand-col", default="STRAND", help="Edit strand column.")
     parser.add_argument("--ann-col", default="ANN", help="SnpEff ANN column.")
+    parser.add_argument(
+        "--keep-all-cols",
+        action="store_true",
+        help="Skip FINAL_COLUMNS reordering/dropping (keeps CLEAN_ANN and ANN).",
+    )
     return parser.parse_args()
 
 
@@ -274,6 +320,8 @@ def main() -> None:
         alt_col=args.alt_col,
         strand_col=args.strand_col,
         ann_col=args.ann_col,
+        columns=None if args.keep_all_cols else FINAL_COLUMNS,
+        strict_columns=True,
     )
     out_df.to_csv(args.output_path, sep=args.sep, index=False)
 
